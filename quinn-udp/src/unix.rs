@@ -18,6 +18,10 @@ use super::{
     EcnCodepoint, IO_ERROR_LOG_INTERVAL, RecvMeta, Transmit, UdpSockRef, cmsg, log_sendmsg_error,
 };
 
+mod pemi;
+use pemi::{packet_id, PeerTime};
+use crate::log::info;
+
 // Adapted from https://github.com/apple-oss-distributions/xnu/blob/8d741a5de7ff4191bf97d57b9f54c2f6d4a15585/bsd/sys/socket_private.h
 #[cfg(apple_fast)]
 #[repr(C)]
@@ -80,10 +84,13 @@ pub struct UdpSocketState {
     /// In particular, we do not use IP_TOS cmsg_type in this case,
     /// which is not supported on Linux <3.13 and results in not sending the UDP packet at all.
     sendmsg_einval: AtomicBool,
+
+    peer_time: PeerTime,
 }
 
 impl UdpSocketState {
     pub fn new(sock: UdpSockRef<'_>) -> io::Result<Self> {
+        let peer_time = PeerTime::new(&0.0);
         let io = sock.0;
         let mut cmsg_platform_space = 0;
         if cfg!(target_os = "linux")
@@ -190,6 +197,7 @@ impl UdpSocketState {
             gro_segments: gro::gro_segments(),
             may_fragment,
             sendmsg_einval: AtomicBool::new(false),
+            peer_time,
         })
     }
 
@@ -230,7 +238,30 @@ impl UdpSocketState {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> io::Result<usize> {
-        recv(socket.0, bufs, meta)
+        let res = recv(socket.0, bufs, meta);
+
+        if let Ok(n) = res {
+            for i in 0..n {
+                let len = meta[i].len;
+                // Safety: `IoSliceMut::as_mut_ptr` points to the start of the buffer
+                // which was filled by `recvmmsg` and is valid for `len` bytes.
+                let buf_slice = unsafe { std::slice::from_raw_parts(bufs[i].as_mut_ptr(), len) };
+                let stride = meta[i].stride;
+                let elapsed = self.peer_time.elapsed();
+                if stride > 0 && stride < len {
+                    let mut offset = 0;
+                    while offset < len {
+                        let end = (offset + stride).min(len);
+                        info!("recv {:?} {}", elapsed, packet_id(&buf_slice[offset..end]));
+                        offset = end;
+                    }
+                } else {
+                    info!("recv {:?} {}", elapsed, packet_id(buf_slice));
+                }
+            }
+        }
+
+        res
     }
 
     /// The maximum amount of segments which can be transmitted if a platform
@@ -328,6 +359,18 @@ fn send(
         encode_src_ip,
         state.sendmsg_einval(),
     );
+
+    let elapsed = state.peer_time.elapsed();
+    match transmit.segment_size {
+        Some(segment_size) if segment_size > 0 && segment_size < transmit.contents.len() => {
+            for chunk in transmit.contents.chunks(segment_size) {
+                info!("send {:?} {}", elapsed, packet_id(chunk));
+            }
+        }
+        _ => {
+            info!("send {:?} {}", elapsed, packet_id(transmit.contents));
+        }
+    }
 
     loop {
         let n = unsafe { libc::sendmsg(io.as_raw_fd(), &msg_hdr, 0) };
